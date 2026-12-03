@@ -26,7 +26,7 @@ LOG_FILE="/var/log/${APP_NAME}.log"
 ERR_LOG_FILE="/var/log/${APP_NAME}.err.log"
 
 DEFAULT_VERSION="latest"
-DEFAULT_LOG_LEVEL="silent"
+DEFAULT_LOG_LEVEL="info"
 
 ACTION="install"
 PANEL_URLS=()
@@ -479,7 +479,7 @@ render_config() {
 $(render_panels_block)
 
 log:
-  # 默认 silent（完全不输出日志）；需要日志时请手动修改本文件为 info/debug/warn/error
+  # 默认 info（可排障）；追求极致精简可手动改为 silent/off
   level: $(yaml_quote "$LOG_LEVEL")
 
 ws:
@@ -702,10 +702,17 @@ EOF
         cat >"${TMP_DIR}/service" <<EOF
 #!/sbin/openrc-run
 
-description="sekai Fboard Node"
+description="sekai Node"
+# supervise-daemon keeps the node in the foreground and respawns it when
+# it dies — the OpenRC counterpart of systemd's Restart=always.
+# command_background=true only forked the process: a crashed node left
+# OpenRC's state marked "started", so every later rc-service start
+# no-oped with "already been started" until files were removed by hand.
+supervisor="supervise-daemon"
+respawn_delay="3"
+respawn_max="0"
 command="${BINARY_PATH}"
 command_args="-c ${CONFIG_FILE}"
-command_background=true
 pidfile="/run/${APP_NAME}.pid"
 output_log="${LOG_FILE}"
 error_log="${ERR_LOG_FILE}"
@@ -718,6 +725,10 @@ depend() {
 }
 
 start_pre() {
+    # Drop leftovers from a previous crash so a stale pidfile can never
+    # wedge the next start (supervise-daemon --start refuses when the
+    # pidfile names a live process).
+    rm -f /run/${APP_NAME}.pid
     if [ -f ${CREDENTIALS_FILE} ]; then
         set -a
         . ${CREDENTIALS_FILE}
