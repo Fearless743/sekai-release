@@ -1,0 +1,205 @@
+name: Build & Upload
+
+on:
+  repository_dispatch:
+    types: [build-release]
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build:
+    name: Build ${{ matrix.target }}
+    runs-on: ${{ matrix.os }}
+    env:
+      CARGO_TARGET_DIR: ${{ matrix.use_cross && 'target-cross' || 'target' }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # Linux nodes are shipped as static musl binaries. cross' glibc 2.23
+          # image miscompiles opt-level="z" + fat LTO into unaligned `movaps`
+          # (deterministic SIGSEGV after startup); musl is fully static and
+          # unaffected, and also runs on older systems that lack glibc 2.39.
+          # Each musl artifact is ALSO published under its *gnu* asset name so
+          # that `sekai upgrade` on existing glibc nodes (which select the gnu
+          # asset from their own target_env) receives the same stable binary.
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-musl
+            alias: x86_64-unknown-linux-gnu
+            archive: tar.gz
+            use_cross: true
+          - os: ubuntu-latest
+            target: aarch64-unknown-linux-musl
+            alias: aarch64-unknown-linux-gnu
+            archive: tar.gz
+            use_cross: true
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+            archive: zip
+            use_cross: false
+          - os: macos-15
+            target: aarch64-apple-darwin
+            archive: tar.gz
+            use_cross: false
+    steps:
+      # Clone the private source repo at the dispatched tag.
+      - name: Checkout source
+        uses: actions/checkout@v4
+        with:
+          repository: Fearless743/sekai
+          ref: ${{ github.event.client_payload.tag }}
+          token: ${{ secrets.SOURCE_REPO_PAT }}
+
+      # Pin the last verified toolchain for all targets.
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@1.98.1
+        with:
+          targets: ${{ matrix.target }}
+
+      # cross' musl image ships its own aarch64 musl gcc/CMake sysroot, so no
+      # host cross-compiler needs to be installed here.
+
+      - name: Install cross (containerised cross-compile)
+        if: matrix.use_cross
+        run: cargo install cross --locked
+
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@v2
+
+      - name: Build (full-featured node)
+        shell: bash
+        env:
+          FBOARD_LICENSE_PUBKEY: ${{ secrets.LICENSE_PUBKEY_HEX }}
+          TAG: ${{ github.event.client_payload.tag }}
+        run: |
+          # The tag is the single source of truth for the version: set it in
+          # this ephemeral checkout instead of expecting a local Cargo.toml
+          # bump. CARGO_PKG_VERSION (reported to panels) then matches the tag.
+          VERSION="${TAG#v}"
+          if ! printf '%s' "$VERSION" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+'; then
+            echo "::error::cannot derive a version from tag '$TAG'"
+            exit 1
+          fi
+          awk -v ver="$VERSION" '
+            /^\[/ { inpkg = ($0 == "[package]") }
+            inpkg && /^version[[:space:]]*=/ { sub(/=.*/, "= \"" ver "\""); inpkg = 0 }
+            { print }
+          ' Cargo.toml > Cargo.toml.new
+          mv Cargo.toml.new Cargo.toml
+          grep -q "^version = \"$VERSION\"" Cargo.toml || {
+            echo "::error::failed to set Cargo.toml version to $VERSION"
+            exit 1
+          }
+          echo "Building version $VERSION"
+          # cross runs cargo inside Docker and does not forward arbitrary env
+          # vars. cargo's [env] config is read inside the container too, so
+          # option_env!() sees the real key on every target. Without this,
+          # musl/aarch64 binaries silently get the all-zero placeholder and
+          # fail license signature verification at startup.
+          mkdir -p .cargo
+          printf '[env]\nFBOARD_LICENSE_PUBKEY = "%s"\n' "$FBOARD_LICENSE_PUBKEY" > .cargo/config.toml
+          if [ "${{ matrix.use_cross }}" = "true" ]; then
+            cross build --release --target ${{ matrix.target }} --bin sekai --target-dir "$CARGO_TARGET_DIR"
+          else
+            cargo build --release --target ${{ matrix.target }} --bin sekai --target-dir "$CARGO_TARGET_DIR"
+          fi
+
+      - name: Verify license pubkey baked in
+        shell: bash
+        env:
+          PUBKEY: ${{ secrets.LICENSE_PUBKEY_HEX }}
+        run: |
+          [ -n "$PUBKEY" ] || { echo "::error::LICENSE_PUBKEY_HEX secret is empty"; exit 1; }
+          BIN="${CARGO_TARGET_DIR}/${{ matrix.target }}/release/sekai"
+          [ -f "$BIN" ] || BIN="${CARGO_TARGET_DIR}/${{ matrix.target }}/release/sekai.exe"
+          grep -aq "$PUBKEY" "$BIN" || { echo "::error::license pubkey not baked into $BIN"; exit 1; }
+
+      - name: Verify Linux binary is static
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          BIN="${CARGO_TARGET_DIR}/${{ matrix.target }}/release/sekai"
+          file "$BIN"
+          # A static musl binary has no dynamic interpreter / GLIBC version deps.
+          if readelf -l "$BIN" | grep -q 'INTERP'; then
+            echo "::error::$BIN is dynamically linked; expected static musl"
+            exit 1
+          fi
+          if readelf --version-info "$BIN" 2>/dev/null | grep -q 'GLIBC_'; then
+            echo "::error::$BIN links glibc; expected static musl"
+            exit 1
+          fi
+
+      - name: Package (unix)
+        if: matrix.archive == 'tar.gz'
+        run: |
+          mkdir -p out
+          cd "${CARGO_TARGET_DIR}/${{ matrix.target }}/release"
+          tar czf "../../../out/sekai-${{ matrix.target }}.tar.gz" sekai
+          # Also ship under the gnu asset name with identical (stable musl)
+          # contents, so glibc nodes' `sekai upgrade` gets a working binary.
+          if [ -n "${{ matrix.alias }}" ]; then
+            cp "../../../out/sekai-${{ matrix.target }}.tar.gz" "../../../out/sekai-${{ matrix.alias }}.tar.gz"
+          fi
+      - name: Package (windows)
+        if: matrix.archive == 'zip'
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force out | Out-Null
+          Compress-Archive -Path "${env:CARGO_TARGET_DIR}/${{ matrix.target }}/release/sekai.exe" -DestinationPath out/sekai-${{ matrix.target }}.zip
+
+      # Upload straight to the release: GitHub Actions artifact storage is an
+      # account-wide quota that can be exhausted by other repos.
+      - name: Upload binary to release (unix)
+        if: matrix.archive == 'tar.gz'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.event.client_payload.tag }}
+        run: |
+          gh release upload "$TAG" out/sekai-${{ matrix.target }}.tar.gz --repo ${{ github.repository }} --clobber
+          if [ -n "${{ matrix.alias }}" ]; then
+            gh release upload "$TAG" out/sekai-${{ matrix.alias }}.tar.gz --repo ${{ github.repository }} --clobber
+          fi
+
+      - name: Upload binary to release (windows)
+        if: matrix.archive == 'zip'
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.event.client_payload.tag }}
+        run: gh release upload $env:TAG out/sekai-${{ matrix.target }}.zip --repo ${{ github.repository }} --clobber
+
+  verify-release:
+    name: Verify release is complete
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      # A failed build job must not leave a release that 404s for a whole
+      # platform (v0.1.3 shipped without the x86_64 glibc asset).
+      - name: Check every expected asset is present
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.event.client_payload.tag }}
+        run: |
+          expected=(
+            sekai-x86_64-unknown-linux-gnu.tar.gz
+            sekai-aarch64-unknown-linux-gnu.tar.gz
+            sekai-x86_64-unknown-linux-musl.tar.gz
+            sekai-aarch64-unknown-linux-musl.tar.gz
+            sekai-x86_64-pc-windows-msvc.zip
+            sekai-aarch64-apple-darwin.tar.gz
+          )
+          actual="$(gh release view "$TAG" --repo ${{ github.repository }} --json assets --jq '.assets[].name')"
+          missing=()
+          for asset in "${expected[@]}"; do
+            grep -qx "$asset" <<<"$actual" || missing+=("$asset")
+          done
+          if [ "${#missing[@]}" -gt 0 ]; then
+            echo "::error::Release $TAG is missing assets: ${missing[*]}"
+            exit 1
+          fi
+          echo "All ${#expected[@]} platform assets present in $TAG"
